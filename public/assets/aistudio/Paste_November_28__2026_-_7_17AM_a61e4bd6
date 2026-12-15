@@ -1,0 +1,826 @@
+"""Playwright-based MangaGo scraper engine adapted directly from mangadown.py."""
+
+import base64
+import os
+import queue
+import re
+import ssl
+import threading
+import time
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
+
+from playwright.sync_api import sync_playwright
+
+from .library import DEFAULT_ROOTS
+
+LOGIN_URL = (
+    "https://www.mangago.me/home/accounts/login/"
+    "?redir=https%3A%2F%2Fwww.mangago.me%2Fhome%2Fnotification%2F"
+)
+BASE_URL = "https://www.mangago.me"
+DEFAULT_EMAIL = "krishnatejhere@gmail.com"
+DEFAULT_PASSWORD = "kiTTu@28"
+MAX_WORKERS = 8
+DEFAULT_OUTPUT_DIR = DEFAULT_ROOTS[0]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+SSL_CTX = ssl.create_default_context()
+SSL_CTX.check_hostname = False
+SSL_CTX.verify_mode = ssl.CERT_NONE
+
+
+def sanitize_filename(name):
+    if not name:
+        return "Unknown"
+    for c in '<>:"/\\|?*':
+        name = name.replace(c, "_")
+    return name.strip() or "Unknown"
+
+
+def chapter_key(url):
+    """Stable id for a chapter, ignoring the page-number part of the URL."""
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    if parts and re.fullmatch(r"(pg-)?\d+", parts[-1], re.IGNORECASE):
+        parts = parts[:-1]
+    return parts[-1] if parts else url
+
+
+JS_IMAGE_INFO = r"""
+() => {
+    const imgs = Array.from(document.querySelectorAll('#pic_container img'));
+    const bad = /ajax-loader|blank\.gif|spacer\.|^data:image\/gif|loading\./i;
+    const urls = [];
+    let placeholders = 0;
+    for (const i of imgs) {
+        const cands = [
+            i.getAttribute('src'), i.getAttribute('data-src'), i.getAttribute('data-original'),
+            i.getAttribute('data-lazy-src'), i.getAttribute('data-cfsrc'), i.currentSrc
+        ];
+        const good = cands.find(c => c && !bad.test(c));
+        if (good) urls.push(good); else placeholders++;
+    }
+    return { urls: urls, placeholders: placeholders, total: imgs.length };
+}
+"""
+
+JS_NUDGE = r"""
+(step) => {
+    const imgs = Array.from(document.querySelectorAll('#pic_container img'));
+    const bad = /ajax-loader|blank\.gif|spacer\.|^data:image\/gif|loading\./i;
+    const isReal = i => [
+        i.getAttribute('src'), i.getAttribute('data-src'), i.getAttribute('data-original'),
+        i.getAttribute('data-lazy-src'), i.getAttribute('data-cfsrc'), i.currentSrc
+    ].some(c => c && !bad.test(c));
+    const unloaded = imgs.filter(i => !isReal(i));
+    const idx = Number.isFinite(step) ? step : 0;
+    if (unloaded.length > 0) {
+        unloaded[idx % unloaded.length].scrollIntoView({ block: 'center' });
+    } else if (imgs.length > 0) {
+        imgs[idx % imgs.length].scrollIntoView({ block: 'center' });
+    }
+    window.dispatchEvent(new Event('scroll'));
+    window.dispatchEvent(new Event('resize'));
+    return imgs.length;
+}
+"""
+
+JS_SWEEP_TO = r"""
+(frac) => {
+    const h = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+    window.scrollTo(0, Math.floor(h * frac));
+    window.dispatchEvent(new Event('scroll'));
+}
+"""
+
+JS_FETCH_B64 = """
+async (url) => {
+    const r = await fetch(url, { credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const buf = new Uint8Array(await r.arrayBuffer());
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < buf.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+}
+"""
+
+
+class MangaScraper:
+    """Thread-safe Playwright scraper adapted from mangadown.py."""
+
+    def __init__(self, gui_queue, pause_event, stop_scrape_event):
+        self.gui_queue = gui_queue
+        self.pause_event = pause_event
+        self.stop_scrape_event = stop_scrape_event
+        self.shutdown_event = threading.Event()
+
+        self.playwright = None
+        self.browser = None
+        self.context = None
+        self.page = None
+        self.stop_url_target = ""
+
+        self.task_queue = queue.Queue()
+        self._worker = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker.start()
+
+    def log(self, level, msg):
+        self.gui_queue.put(("log", level, msg))
+
+    def should_stop(self):
+        return self.stop_scrape_event.is_set() or self.shutdown_event.is_set()
+
+    def wait_if_paused(self):
+        while not self.pause_event.is_set() and not self.should_stop():
+            time.sleep(0.3)
+
+    def _ensure_browser(self):
+        if self.page is not None:
+            return True
+        try:
+            self.playwright = sync_playwright().start()
+            self.browser = self.playwright.chromium.launch(
+                headless=False,
+                channel="chrome",
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--ignore-certificate-errors",
+                ],
+            )
+            self.context = self.browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                user_agent=USER_AGENT,
+                ignore_https_errors=True,
+            )
+            self.page = self.context.new_page()
+            return True
+        except Exception as e:
+            self.log("error", f"Failed to start browser (is Google Chrome installed?): {e}")
+            self.gui_queue.put(("browser_failed",))
+            return False
+
+    def _worker_loop(self):
+        while not self.shutdown_event.is_set():
+            try:
+                task = self.task_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            kind = task[0]
+            if kind == "open_browser":
+                self._action_open_browser(task[1], task[2], task[3])
+            elif kind == "start_scrape":
+                self._action_start_scrape(task[1], task[2], task[3])
+            elif kind == "exit":
+                break
+
+        try:
+            if self.browser:
+                self.browser.close()
+            if self.playwright:
+                self.playwright.stop()
+        except Exception:
+            pass
+
+    def open_browser(self, email, password, start_url=LOGIN_URL):
+        self.task_queue.put(("open_browser", email, password, start_url or LOGIN_URL))
+
+    def run_scraper_loop(self, output_dir, stop_url_target="", patient_mode=True):
+        self.task_queue.put(("start_scrape", output_dir, stop_url_target, patient_mode))
+
+    def close(self):
+        self.stop_scrape_event.set()
+        self.shutdown_event.set()
+        self.task_queue.put(("exit",))
+
+    def _action_open_browser(self, email, password, start_url):
+        if not self._ensure_browser():
+            return
+        try:
+            self.log("info", f"Opening browser at {start_url} ...")
+            self.page.goto(start_url, wait_until="domcontentloaded", timeout=60000)
+            self.page.bring_to_front()
+            self._wait_for_cloudflare()
+
+            if email and password and "mangago.me" in start_url and "login" in start_url:
+                try:
+                    self.page.wait_for_selector("#email", timeout=15000)
+                    self.page.fill("#email", email)
+                    self.page.fill("#password", password)
+                    self.log("warning", "Credentials autofilled. Complete the CAPTCHA manually.")
+                except Exception as e:
+                    self.log("error", f"Could not autofill login fields: {e}")
+            else:
+                self.log("info", "Navigate to chapter 1 in the browser, then click '2. Start Scraping'.")
+
+            self.gui_queue.put(("browser_ready",))
+            self.gui_queue.put((
+                "dialog",
+                "Browser Ready",
+                "1. Complete Login/CAPTCHA in the browser (if needed)\n"
+                "2. Navigate to your target chapter 1\n"
+                "3. Return here and click '2. Start Scraping'",
+            ))
+        except Exception as e:
+            self.log("error", f"Failed to open browser page: {e}")
+            self.gui_queue.put(("browser_failed",))
+
+    def _wait_for_cloudflare(self, max_wait=90):
+        start = time.time()
+        warned = False
+        while time.time() - start < max_wait and not self.should_stop():
+            try:
+                title = (self.page.title() or "").lower()
+            except Exception:
+                title = ""
+            if "just a moment" in title or "attention required" in title:
+                if not warned:
+                    self.log("warning", "Cloudflare check detected - waiting for it to clear...")
+                    warned = True
+                time.sleep(1)
+            else:
+                return
+
+    def _read_image_info(self):
+        try:
+            return self.page.evaluate(JS_IMAGE_INFO)
+        except Exception:
+            return {"urls": [], "placeholders": 0, "total": 0}
+
+    def _read_page_meta(self):
+        try:
+            names = self.page.evaluate(
+                """() => ({
+                    series: (document.querySelector('#series') || {}).textContent || '',
+                    chapter: (document.querySelector('#dropdown-chapter-page') || {}).textContent || ''
+                })"""
+            )
+        except Exception:
+            names = {"series": "", "chapter": ""}
+        series = sanitize_filename(names["series"].strip()) if names["series"].strip() else "Unknown_Series"
+        chapter = sanitize_filename(names["chapter"].strip()) if names["chapter"].strip() else "Unknown_Chapter"
+        return series, chapter
+
+    def _sweep_page_once(self):
+        """Scroll progressively down the chapter so all lazy-loaded images trigger in parallel."""
+        for frac in (0.0, 0.12, 0.25, 0.38, 0.50, 0.62, 0.75, 0.88, 1.0):
+            if self.should_stop():
+                return
+            self.wait_if_paused()
+            try:
+                self.page.evaluate(JS_SWEEP_TO, frac)
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+    def wait_for_page_ready(self, patient_mode=True):
+        max_reloads = 2 if patient_mode else 0
+        stall_limit = 45 if patient_mode else 20
+
+        for reload_idx in range(max_reloads + 1):
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=45000)
+            except Exception:
+                self.log("warning", "DOM content load timed out - continuing anyway.")
+
+            self._wait_for_cloudflare()
+
+            try:
+                self.page.wait_for_selector("#pic_container img", state="attached", timeout=25000)
+            except Exception:
+                self.log("warning", "Timed out waiting for images inside #pic_container.")
+                if reload_idx < max_reloads and not self.should_stop():
+                    self.log("warning", "Reloading page to retry loading images...")
+                    try:
+                        self.page.reload(wait_until="domcontentloaded", timeout=45000)
+                    except Exception:
+                        pass
+                    continue
+                return False
+
+            _cur, expected = self.parse_tip(self.read_page_tip_text())
+            info = self._read_image_info()
+            target = expected if (expected and info["total"] > 1) else None
+
+            if target and target > 1:
+                self.gui_queue.put(("status", f"Scrolling chapter to trigger all {target} pages..."))
+                self._sweep_page_once()
+
+            def is_done(i):
+                if not i["urls"]:
+                    return False
+                if target is not None:
+                    return len(i["urls"]) >= target
+                return i["placeholders"] == 0
+
+            last_count, last_change = -1, time.time()
+            step = 0
+            stalled = False
+            while not self.should_stop():
+                self.wait_if_paused()
+                info = self._read_image_info()
+                if is_done(info):
+                    time.sleep(0.4)
+                    again = self._read_image_info()
+                    if is_done(again) and len(again["urls"]) == len(info["urls"]):
+                        info = again
+                        break
+                    info = again
+
+                cur_count = len(info["urls"])
+                if cur_count != last_count:
+                    last_count, last_change = cur_count, time.time()
+                elif time.time() - last_change > stall_limit:
+                    stalled = True
+                    break
+
+                self.gui_queue.put(("status", f"Waiting for all pages: {cur_count}/{target or info['total']}..."))
+                try:
+                    self.page.evaluate(JS_NUDGE, step)
+                except Exception:
+                    pass
+                step += 1
+                time.sleep(0.45 if patient_mode else 0.35)
+
+            if not stalled or self.should_stop():
+                break
+
+            missing_cnt = (target - len(info["urls"])) if target else info["placeholders"]
+            if reload_idx < max_reloads and missing_cnt > 0:
+                self.log(
+                    "warning",
+                    f"Page stalled at {len(info['urls'])}/{target or info['total']} - reloading to recover remaining pages ({reload_idx + 1}/{max_reloads})...",
+                )
+                try:
+                    self.page.reload(wait_until="domcontentloaded", timeout=45000)
+                    time.sleep(1.5)
+                except Exception:
+                    pass
+                continue
+            else:
+                self.log("warning", f"Image list stalled at {len(info['urls'])}/{target or info['total']} - continuing.")
+                break
+
+        try:
+            self.page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+
+        if target and len(info["urls"]) < target:
+            self.log("warning", f"Only {len(info['urls'])} of {target} images found on this page.")
+        elif not target and info["placeholders"]:
+            self.log("warning", f"{info['placeholders']} image(s) still show placeholders.")
+        return True
+
+    def load_page_logic(self, patient_mode=True):
+        ready = self.wait_for_page_ready(patient_mode=patient_mode)
+        series, chapter = self._read_page_meta()
+
+        img_urls = []
+        if ready:
+            info = self._read_image_info()
+            for src in info["urls"]:
+                url = src if src.lower().startswith(("data:", "blob:")) else urljoin(self.page.url, src)
+                img_urls.append(url)
+            self.log("info", f"Detected {len(img_urls)} image(s) on the page.")
+
+        return img_urls, chapter, series
+
+    @staticmethod
+    def _sniff_ext(data, url):
+        if data[:3] == b"\xff\xd8\xff":
+            return "jpg"
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "png"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "webp"
+        if data[:4] == b"GIF8":
+            return "gif"
+        ext = os.path.splitext(urlparse(url).path)[1].lstrip(".").lower()
+        return ext if ext in ("jpg", "jpeg", "png", "webp", "gif", "avif") else "jpg"
+
+    def _build_headers(self, urls):
+        referer = self.page.url
+        by_host = {}
+        for u in urls:
+            if u.lower().startswith(("data:", "blob:")):
+                continue
+            host = urlparse(u).netloc
+            if host in by_host:
+                continue
+            try:
+                cookies = self.context.cookies(u)
+                cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            except Exception:
+                cookie_header = ""
+            h = {
+                "User-Agent": USER_AGENT,
+                "Referer": referer,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            }
+            if cookie_header:
+                h["Cookie"] = cookie_header
+            by_host[host] = h
+        return by_host
+
+    @staticmethod
+    def _is_image(data):
+        if not data or len(data) < 64:
+            return False
+        if (
+            data[:3] == b"\xff\xd8\xff"
+            or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or data[:4] == b"GIF8"
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+            or data[4:12] in (b"ftypavif", b"ftypavis")
+            or data[:2] == b"BM"
+        ):
+            return True
+        head = data[:200].lstrip().lower()
+        if head.startswith((b"<", b"{", b"error")):
+            return False
+        return len(data) > 2000
+
+    def _fetch_bytes(self, url, headers, retries=4):
+        for attempt in range(retries):
+            self.wait_if_paused()
+            if self.should_stop():
+                return None
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as r:
+                    data = r.read()
+                    if r.status == 200 and self._is_image(data):
+                        return data
+            except Exception:
+                pass
+            time.sleep(0.5 * (attempt + 1))
+        return None
+
+    def _fallback_download(self, url):
+        if not url.lower().startswith(("data:", "blob:")):
+            try:
+                hdrs = self._build_headers([url])[urlparse(url).netloc]
+                req = urllib.request.Request(url, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=40, context=SSL_CTX) as r:
+                    data = r.read()
+                    if r.status == 200 and self._is_image(data):
+                        return data
+            except Exception:
+                pass
+            try:
+                r = self.page.request.get(url, headers={"Referer": self.page.url}, timeout=40000)
+                if r.status == 200 and self._is_image(r.body()):
+                    return r.body()
+            except Exception:
+                pass
+        try:
+            data = base64.b64decode(self.page.evaluate(JS_FETCH_B64, url))
+            if self._is_image(data):
+                return data
+        except Exception:
+            pass
+        return None
+
+    def read_page_tip_text(self):
+        try:
+            return self.page.evaluate(
+                "() => { const e = document.querySelector('.multi_pg_tip'); return e ? e.textContent.trim() : ''; }"
+            )
+        except Exception:
+            return None
+
+    @staticmethod
+    def parse_tip(tip):
+        m = re.search(r"\(\s*(\d+)\s*/\s*(\d+)\s*\)", tip or "")
+        return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+    def click_next(self, current_url, prev_tip):
+        locator = self.page.locator("a.next_page, div.next_page a")
+        for i in range(locator.count()):
+            btn = locator.nth(i)
+            href = (btn.get_attribute("href") or "").strip()
+            if not href or href.lower().startswith("javascript") or href == "#":
+                continue
+
+            try:
+                btn.scroll_into_view_if_needed(timeout=5000)
+                btn.click(timeout=10000)
+            except Exception:
+                try:
+                    btn.dispatch_event("click")
+                except Exception as e:
+                    self.log("warning", f"Could not click next button: {e}")
+                    continue
+
+            changed = False
+            deadline = time.time() + 25
+            while time.time() < deadline and not self.should_stop():
+                if self.page.url != current_url:
+                    changed = True
+                    break
+                tip_now = self.read_page_tip_text()
+                if prev_tip and tip_now and tip_now != prev_tip:
+                    changed = True
+                    break
+                time.sleep(0.1)
+
+            if not changed:
+                self.log("warning", "Clicked next but nothing changed on the page.")
+                return False
+
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+
+            if prev_tip and chapter_key(self.page.url) == chapter_key(current_url):
+                end = time.time() + 10
+                while time.time() < end and not self.should_stop():
+                    tip_now = self.read_page_tip_text()
+                    if tip_now and tip_now != prev_tip:
+                        break
+                    time.sleep(0.1)
+            return True
+        return False
+
+    def _submit_download(self, executor, url):
+        if url.lower().startswith(("data:", "blob:")):
+            return None
+        headers = self._build_headers([url])[urlparse(url).netloc]
+        return executor.submit(self._fetch_bytes, url, headers)
+
+    @staticmethod
+    def _cbz_image_count(path):
+        try:
+            with zipfile.ZipFile(path) as z:
+                return len(z.namelist())
+        except Exception:
+            return 0
+
+    def _flush_chapter(self, pending, output_dir):
+        ex = pending["executor"]
+        urls, name, series = pending["urls"], pending["name"], pending["series"]
+        expected = pending["expected"]
+        total = len(urls)
+
+        try:
+            self.gui_queue.put(("chapter", f"{series}  -  {name}"))
+
+            if pending["skip"]:
+                self.log("info", f"Skipped '{name}.cbz' - already complete.")
+                self.gui_queue.put(("progress", 1, 1))
+                return True
+            if not total:
+                self.log("error", f"No images collected for {name}.")
+                return False
+
+            if expected and total < expected and len(pending["pages_seen"]) < expected:
+                missing_pages = sorted(set(range(1, expected + 1)) - pending["pages_seen"])
+                self.log(
+                    "warning",
+                    f"{name}: found {total} image URL(s) but counter says {expected}. Missing: {missing_pages[:20]}",
+                )
+
+            self.log("chapter", f">>> Saving: {series} - {name} ({total} images)")
+            self.gui_queue.put(("status", "Finishing downloads..."))
+
+            results = {}
+            for i, url in enumerate(urls):
+                if self.should_stop():
+                    return False
+                fut = pending["futures"].get(url)
+                data = fut.result() if fut else None
+                if data and self._is_image(data):
+                    results[i] = data
+                self.gui_queue.put(("progress", len(results), total))
+
+            for rnd in range(1, 5):
+                missing = [i for i in range(total) if i not in results]
+                if not missing or self.should_stop():
+                    break
+                self.log(
+                    "warning",
+                    f"Retry round {rnd}: {len(missing)} image(s) missing "
+                    f"(#{', #'.join(str(i + 1) for i in missing[:12])}{'...' if len(missing) > 12 else ''})",
+                )
+                for i in missing:
+                    self.wait_if_paused()
+                    if self.should_stop():
+                        return False
+                    data = self._fallback_download(urls[i])
+                    if data:
+                        results[i] = data
+                        self.gui_queue.put(("progress", len(results), total))
+                        self.gui_queue.put(("status", f"Recovered image {i + 1} ({len(results)}/{total})"))
+                time.sleep(0.8 * rnd)
+
+            failed = [i + 1 for i in range(total) if i not in results]
+            for n in failed:
+                self.log("error", f"Image #{n} could not be downloaded: {urls[n - 1][:110]}")
+
+            if not results:
+                self.log("error", f"Nothing could be downloaded for {name}.")
+                return False
+
+            series_dir = os.path.join(output_dir, series)
+            os.makedirs(series_dir, exist_ok=True)
+            cbz_path = os.path.join(series_dir, f"{name}.cbz")
+            tmp_path = cbz_path + ".part"
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zipf:
+                for i in sorted(results):
+                    ext = self._sniff_ext(results[i], urls[i])
+                    zipf.writestr(f"{i + 1:03d}.{ext}", results[i])
+            os.replace(tmp_path, cbz_path)
+
+            want = max(expected or 0, total)
+            if len(results) >= want:
+                self.log("success", f"Saved {name}.cbz - COMPLETE ({len(results)}/{want} pages)")
+            else:
+                self.log("warning", f"Saved {name}.cbz - INCOMPLETE ({len(results)}/{want} pages).")
+            return True
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    def _action_start_scrape(self, output_dir, stop_url_target="", patient_mode=True):
+        if not self.page:
+            self.log("error", "Browser is not open! Click '1. Open Browser & Login' first.")
+            self.gui_queue.put(("done", "Error: browser not open", []))
+            return
+
+        output_dir = os.path.abspath(output_dir or DEFAULT_OUTPUT_DIR)
+        stop_url_target = (stop_url_target or "").strip()
+        chapters_done = 0
+        touched_series = set()
+        pending = None
+
+        try:
+            while not self.should_stop():
+                current_url = self.page.url
+                if stop_url_target and stop_url_target in current_url:
+                    self.log("warning", f"Auto-pause triggered by URL match: {current_url}")
+                    self.pause_event.clear()
+                    self.gui_queue.put(("auto_paused", current_url))
+
+                key = chapter_key(current_url)
+
+                self.wait_if_paused()
+                if self.should_stop():
+                    break
+
+                # Flush previous chapter BEFORE starting to load the next chapter
+                if pending and pending["key"] != key:
+                    if self._flush_chapter(pending, output_dir):
+                        chapters_done += 1
+                        touched_series.add(pending["series"])
+                        self.gui_queue.put(("stats", chapters_done))
+                    pending = None
+                    if self.should_stop():
+                        break
+
+                if pending and pending["skip"] and pending["key"] == key:
+                    try:
+                        self.page.wait_for_load_state("domcontentloaded", timeout=30000)
+                    except Exception:
+                        pass
+                    tip = self.read_page_tip_text()
+                    cur, total = self.parse_tip(tip)
+                    self.gui_queue.put(("status", f"Skipping finished chapter... page {cur}/{total}"))
+                    if cur and total:
+                        self.gui_queue.put(("progress", cur, total))
+                    if not self.click_next(current_url, tip):
+                        self.log("info", "No more 'next' button found. Finished.")
+                        break
+                    continue
+
+                # Wait briefly for page DOM and check chapter skip BEFORE waiting for all images
+                try:
+                    self.page.wait_for_load_state("domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
+                self._wait_for_cloudflare()
+
+                tip = self.read_page_tip_text()
+                cur, total = self.parse_tip(tip)
+                series, chapter = self._read_page_meta()
+
+                if pending is None:
+                    name = sanitize_filename(key if chapter.startswith("Unknown") else chapter)
+                    pending = {
+                        "key": key,
+                        "name": name,
+                        "series": series,
+                        "expected": total,
+                        "urls": [],
+                        "seen": set(),
+                        "pages_seen": set(),
+                        "futures": {},
+                        "skip": False,
+                        "executor": ThreadPoolExecutor(max_workers=MAX_WORKERS),
+                    }
+                    cbz_path = os.path.join(output_dir, series, f"{name}.cbz")
+                    if os.path.exists(cbz_path):
+                        have = self._cbz_image_count(cbz_path)
+                        if total and have >= total:
+                            pending["skip"] = True
+                            self.log("info", f"'{name}.cbz' already has {have}/{total} pages - skipping.")
+                        else:
+                            self.log("warning", f"'{name}.cbz' exists but incomplete ({have}/{total or '?'}) - re-downloading.")
+                    self.gui_queue.put(("chapter", f"{series}  -  {name}"))
+                    if pending["skip"]:
+                        self.gui_queue.put(("status", "Skipping finished chapter..."))
+                        if not self.click_next(current_url, tip):
+                            break
+                        continue
+
+                self.gui_queue.put(("status", "Waiting for all pages to load..."))
+                img_urls = []
+                for attempt in range(3):
+                    img_urls, chapter, series = self.load_page_logic(patient_mode=patient_mode)
+                    if img_urls or self.should_stop():
+                        break
+                    if attempt < 2:
+                        self.log("warning", "No images found - reloading the page...")
+                        try:
+                            self.page.reload(wait_until="domcontentloaded", timeout=45000)
+                        except Exception:
+                            pass
+
+                if self.should_stop():
+                    break
+
+                tip = self.read_page_tip_text()
+                cur, total = self.parse_tip(tip)
+                if total and not pending["expected"]:
+                    pending["expected"] = total
+
+                already_have_page = bool(cur) and cur in pending["pages_seen"]
+                new_urls = [] if already_have_page else [u for u in img_urls if u not in pending["seen"]]
+
+                if not new_urls and cur and not already_have_page:
+                    for _ in range(12):
+                        time.sleep(0.5)
+                        info = self._read_image_info()
+                        fresh = [urljoin(self.page.url, u) for u in info["urls"]]
+                        new_urls = [u for u in fresh if u not in pending["seen"]]
+                        if new_urls:
+                            break
+
+                if total and len(img_urls) > 1 and len(img_urls) >= total:
+                    pending["pages_seen"].update(range(1, total + 1))
+                if cur:
+                    if new_urls:
+                        pending["pages_seen"].add(cur)
+                    else:
+                        self.log("error", f"Page {cur}/{total}: no new image found - it will be missing.")
+
+                for u in new_urls:
+                    pending["seen"].add(u)
+                    pending["urls"].append(u)
+                    pending["futures"][u] = self._submit_download(pending["executor"], u)
+
+                if cur and total:
+                    self.gui_queue.put(("progress", cur, total))
+                self.gui_queue.put(
+                    ("status", f"Page {cur or '?'}/{total or '?'} captured - {len(pending['urls'])} image(s) downloading")
+                )
+                self.log("info", f"{pending['name']}: page {cur or '?'}/{total or '?'} (+{len(new_urls)} image(s))")
+
+                try:
+                    if not self.click_next(current_url, tip):
+                        self.log("info", "No more 'next' button found. Finished.")
+                        break
+                except Exception as e:
+                    self.log("error", f"Navigation error: {e}")
+                    break
+
+            if pending and not self.should_stop():
+                if self._flush_chapter(pending, output_dir):
+                    chapters_done += 1
+                    touched_series.add(pending["series"])
+                    self.gui_queue.put(("stats", chapters_done))
+                pending = None
+
+        except Exception as e:
+            self.log("error", f"Critical processing error: {e}")
+        finally:
+            if pending:
+                pending["executor"].shutdown(wait=False, cancel_futures=True)
+            stopped = self.should_stop()
+            msg = (
+                f"Stopped. {chapters_done} chapter(s) processed."
+                if stopped
+                else f"Finished. {chapters_done} chapter(s) processed. Ready for next series."
+            )
+            self.gui_queue.put(("done", msg, sorted(touched_series)))

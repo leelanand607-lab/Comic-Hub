@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">Comic Hub</string>
+    <string name="tab_browser">Browser</string>
+    <string name="tab_scraper">Scraper</string>
+    <string name="tab_library">Shelf</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_forward">Go forward</string>
+    <string name="cd_reload">Reload page</string>
+    <string name="cd_home">Open start page</string>
+    <string name="cd_autofill">Autofill login credentials</string>
+    <string name="cd_choose_folder">Choose download folder</string>
+    <string name="cd_read_chapter">Read chapter</string>
+    <string name="cd_share_chapter">Share comic file</string>
+    <string name="cd_delete_chapter">Delete comic file</string>
+    <string name="cd_open_settings">Open settings</string>
+    <string name="cd_close_settings">Close settings</string>
+    <string name="cd_app_logo">Comic Hub logo</string>
+    <string name="notif_channel_live_name">Download Live Progress</string>
+    <string name="notif_channel_live_desc">Real-time chapter download progress and Live Alerts / Live Updates</string>
+    <string name="notif_channel_done_name">Download Completed</string>
+    <string name="notif_channel_done_desc">Summary notifications when chapter downloads finish or stop</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_action_resume">Resume</string>
+    <string name="notif_action_stop">Stop</string>
+</resources>

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-label="Panel Rip Android APK Icon">
+  <!-- Matte Carbon Background (#0B0C0E) -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="#0B0C0E"/>
+
+  <!-- Subtle Safe-Zone Dot Matrix Backdrop (pure filled circles, zero patterns) -->
+  <g fill="#EAE6DF" fill-opacity="0.06">
+    <circle cx="136" cy="136" r="2.2"/><circle cx="176" cy="136" r="2.2"/><circle cx="216" cy="136" r="2.2"/><circle cx="256" cy="136" r="2.2"/><circle cx="296" cy="136" r="2.2"/><circle cx="336" cy="136" r="2.2"/><circle cx="376" cy="136" r="2.2"/>
+    <circle cx="136" cy="176" r="2.2"/><circle cx="176" cy="176" r="2.2"/><circle cx="216" cy="176" r="2.2"/><circle cx="256" cy="176" r="2.2"/><circle cx="296" cy="176" r="2.2"/><circle cx="336" cy="176" r="2.2"/><circle cx="376" cy="176" r="2.2"/>
+    <circle cx="136" cy="336" r="2.2"/><circle cx="176" cy="336" r="2.2"/><circle cx="216" cy="336" r="2.2"/><circle cx="256" cy="336" r="2.2"/><circle cx="296" cy="336" r="2.2"/><circle cx="336" cy="336" r="2.2"/><circle cx="376" cy="336" r="2.2"/>
+    <circle cx="136" cy="376" r="2.2"/><circle cx="176" cy="376" r="2.2"/><circle cx="216" cy="376" r="2.2"/><circle cx="256" cy="376" r="2.2"/><circle cx="296" cy="376" r="2.2"/><circle cx="336" cy="376" r="2.2"/><circle cx="376" cy="376" r="2.2"/>
+  </g>
+
+  <!-- TOP-LEFT RIPPED PANEL HALF (shifted slightly up-left) -->
+  <g id="panel-top">
+    <!-- Outer edge -->
+    <path d="M132 108H348C365.673 108 380 122.327 380 140V172L324 204L296 190L246 238L216 224L168 272L138 258L100 292V140C100 122.327 114.327 108 132 108Z" fill="#32363E"/>
+    <!-- Inner panel face -->
+    <path d="M134 114H346C361.464 114 374 126.536 374 142V168L322 197L295 183L245 231L215 217L167 265L137 251L106 279V142C106 126.536 118.536 114 134 114Z" fill="#171A1F"/>
+    <!-- Minimal card header bar + red status diode -->
+    <rect x="132" y="140" width="88" height="10" rx="5" fill="#8B8D93" fill-opacity="0.45"/>
+    <circle cx="344" cy="145" r="7" fill="#E14B5A"/>
+  </g>
+
+  <!-- BOTTOM-RIGHT RIPPED PANEL HALF (shifted slightly down-right) -->
+  <g id="panel-bottom">
+    <!-- Outer edge -->
+    <path d="M412 220V372C412 389.673 397.673 404 380 404H164C146.327 404 132 389.673 132 372V340L188 308L216 322L266 274L296 288L344 240L374 254L412 220Z" fill="#32363E"/>
+    <!-- Inner panel face -->
+    <path d="M406 233V370C406 385.464 393.464 398 378 398H166C150.536 398 138 385.464 138 370V344L190 315L217 329L267 281L297 295L345 247L375 261L406 233Z" fill="#131518"/>
+    <!-- Minimal bottom bar + green status diode -->
+    <rect x="292" y="362" width="88" height="10" rx="5" fill="#8B8D93" fill-opacity="0.35"/>
+    <circle cx="168" cy="367" r="7" fill="#4ADE80"/>
+  </g>
+
+  <!-- GLOWING DOT-MATRIX SEAM REVEALED INSIDE THE RIP -->
+  <g id="rip-dots">
+    <circle cx="136" cy="300" r="6" fill="#E14B5A"/>
+    <circle cx="172" cy="284" r="6" fill="#4ADE80"/>
+    <circle cx="212" cy="264" r="6" fill="#4ADE80"/>
+    <circle cx="256" cy="256" r="7.5" fill="#4ADE80"/>
+    <circle cx="300" cy="248" r="6" fill="#4ADE80"/>
+    <circle cx="340" cy="228" r="6" fill="#E14B5A"/>
+    <circle cx="376" cy="212" r="6" fill="#E14B5A"/>
+  </g>
+</svg>

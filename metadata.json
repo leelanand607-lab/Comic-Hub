@@ -1,0 +1,8 @@
+{
+  "name": "Comic Hub",
+  "description": "Reliable complete-first manhwa browser, CBZ downloader, and offline reader",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
